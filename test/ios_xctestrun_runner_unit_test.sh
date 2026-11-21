@@ -101,6 +101,28 @@ ios_xctestrun_runner(
     post_action_determines_exit_code = True,
 )
 
+genrule(
+  name = "post_action_fail_gen",
+  executable = True,
+  outs = ["post_action_fail.bash"],
+  cmd = """
+echo 'echo "POST-ACTION: Failing." && exit 1' > \$@
+""",
+)
+
+sh_binary(
+  name = "post_action_fail",
+  srcs = [":post_action_fail_gen"],
+)
+
+ios_xctestrun_runner(
+    name = "ios_x86_64_sim_reuse_disabled_runner_with_failing_post_action",
+    device_type = "iPhone Xs",
+    reuse_simulator = False,
+    post_action = ":post_action_fail",
+    post_action_determines_exit_code = True,
+)
+
 ios_xctestrun_runner(
     name = "ios_x86_64_sim_runner_with_hooks",
     device_type = "iPhone Xs",
@@ -270,6 +292,31 @@ EOF
 @end
 EOF
 
+  cat > ios/sleeping_unit_test.m <<EOF
+#import <XCTest/XCTest.h>
+
+@interface SleepingUnitTest : XCTestCase
+
+@end
+
+@implementation SleepingUnitTest
+
+- (void)testOutlastsItsTimeout {
+  [NSThread sleepForTimeInterval:900];
+}
+
+@end
+EOF
+
+  cat > ios/SleepingUnitTest-Info.plist <<EOF
+<plist version="1.0">
+<dict>
+        <key>CFBundleExecutable</key>
+        <string>SleepingUnitTest</string>
+</dict>
+</plist>
+EOF
+
   cat > ios/SmallUnitTest-Info.plist <<EOF
 <plist version="1.0">
 <dict>
@@ -350,6 +397,28 @@ ios_unit_test(
     test_host = ":app",
     env = test_env,
     runner = ":ios_x86_64_sim_runner",
+)
+
+ios_unit_test(
+    name = "PassingUnitTestFailingPostActionSimReuseDisabled",
+    infoplists = ["PassUnitTest-Info.plist"],
+    deps = [":pass_unit_test_lib"],
+    minimum_os_version = "${MIN_OS_IOS}",
+    env = test_env,
+    runner = ":ios_x86_64_sim_reuse_disabled_runner_with_failing_post_action",
+)
+
+objc_library(
+    name = "sleeping_unit_test_lib",
+    srcs = ["sleeping_unit_test.m"],
+)
+
+ios_unit_test(
+    name = "SleepingUnitTestSimReuseDisabled",
+    infoplists = ["SleepingUnitTest-Info.plist"],
+    deps = [":sleeping_unit_test_lib"],
+    minimum_os_version = "${MIN_OS_IOS}",
+    runner = ":ios_x86_64_sim_reuse_disabled_runner",
 )
 
 ios_unit_test(
@@ -735,6 +804,19 @@ function do_ios_test() {
   do_test ios "--test_output=all" "--spawn_strategy=local" "$@"
 }
 
+# Fails unless the simulator the runner created for this test (named in the
+# log by simulator_creator.py) no longer exists.
+function expect_created_simulator_deleted() {
+  local udid
+  udid=$(sed -n "s/^Created new simulator '.*' (\([0-9A-F-]*\))$/\1/p" "$TEST_log" | tail -n 1)
+  if [[ -z "$udid" ]]; then
+    fail "the runner did not create a simulator for this test"
+  fi
+  if xcrun simctl list devices | grep -qF -- "$udid"; then
+    fail "the simulator $udid created for this test was left behind"
+  fi
+}
+
 function test_ios_unit_test_small_pass() {
   create_sim_runners
   create_ios_unit_tests
@@ -799,6 +881,31 @@ function test_ios_unit_test_with_host_sim_reuse_disabled_pass() {
   expect_log "Test Suite 'PassingUnitTest' passed"
   expect_log "Test Suite 'PassingWithHostSimReuseDisabled.xctest' passed"
   expect_log "Executed 4 tests, with 0 failures"
+  expect_created_simulator_deleted
+}
+
+# A post_action that fails and determines the exit code ends the runner before
+# its last step; the simulator made for the test is still deleted.
+function test_ios_unit_test_sim_reuse_disabled_failing_post_action_deletes_simulator() {
+  create_sim_runners
+  create_ios_unit_tests
+  ! do_ios_test //ios:PassingUnitTestFailingPostActionSimReuseDisabled || fail "should fail"
+
+  expect_log "Executed 4 tests, with 0 failures"
+  expect_log "error: post_action exited with '1'"
+  expect_created_simulator_deleted
+}
+
+# A test that outlasts its timeout is sent SIGTERM; the simulator made for it
+# is deleted before the runner exits, within the termination grace period.
+function test_ios_unit_test_sim_reuse_disabled_timeout_deletes_simulator() {
+  create_sim_runners
+  create_ios_unit_tests
+  ! do_ios_test --test_timeout=240 --local_termination_grace_seconds=60 \
+    //ios:SleepingUnitTestSimReuseDisabled || fail "should time out"
+
+  expect_log "TIMEOUT"
+  expect_created_simulator_deleted
 }
 
 function test_ios_unit_test_with_hooks_pass() {

@@ -69,6 +69,24 @@ simulator_pool_slot_claimed=false
 # ones included, stay booted so later tests in this or subsequent runs reuse
 # them warm; killed or wedged sessions are recovered by the TERM/INT trap and
 # the session-marker check in the simulator creator.
+# The simulator the creator made or claimed for this test (simulator_id,
+# below) is handed to the clean-up action exactly once, however the runner
+# ends: as the run's last step, from the EXIT trap when the runner exits early
+# (an error after the device exists, a failed post_action that determines the
+# exit code), and from the TERM/INT trap when a test timeout or Ctrl-C ends it
+# while the device is the test's own. Run only as the last step, a runner that
+# exited early or was terminated left the device it created behind, booted, for
+# every later test on the machine to share the cores with.
+simulator_id=""
+simulator_cleaned_up=false
+_clean_up_simulator() {
+  if [[ "$simulator_cleaned_up" == true || -z "$simulator_id" || "$simulator_id" == unused ]]; then
+    return 0
+  fi
+  simulator_cleaned_up=true
+  SIMULATOR_UDID="$simulator_id" SIMULATOR_REUSE_SIMULATOR="${reuse_simulator:-}" XCTESTRUN_RUNNER_PID="${BASHPID:-$$}" "%(clean_up_simulator_action_binary)s"
+}
+
 _pool_exit_cleanup() {
   if [[ -n "$session_marker" ]]; then
     rm -f "$session_marker"
@@ -76,13 +94,13 @@ _pool_exit_cleanup() {
 }
 
 if [[ -z "${NO_CLEAN:-}" ]]; then
-  trap 'rm -rf "${test_tmp_dir}"; _pool_exit_cleanup' EXIT
+  trap 'rm -rf "${test_tmp_dir}"; _pool_exit_cleanup; _clean_up_simulator || true' EXIT
 else
   test_tmp_dir="${TMPDIR:-/tmp}/test_tmp_dir"
   rm -rf "$test_tmp_dir"
   mkdir -p "$test_tmp_dir"
   echo "note: keeping test dir around at: $test_tmp_dir"
-  trap '_pool_exit_cleanup' EXIT
+  trap '_pool_exit_cleanup; _clean_up_simulator || true' EXIT
 fi
 
 test_bundle_path="%(test_bundle_path)s"
@@ -614,6 +632,15 @@ if [[ "$build_for_device" == false ]]; then
       session_marker=""
     fi
     trap '_on_termination' TERM INT
+  elif [[ -n "$simulator_id" && -z "${reuse_simulator:-}" ]]; then
+    # A device made for this test alone: a timeout or Ctrl-C hands it to the
+    # clean-up action before the runner exits, as a passing run does.
+    _on_own_simulator_termination() {
+      _clean_up_simulator || true
+      trap - TERM INT
+      exit 143
+    }
+    trap '_on_own_simulator_termination' TERM INT
   fi
 fi
 
@@ -902,7 +929,7 @@ if [[
   rm -r "$result_bundle_path"
 fi
 
-SIMULATOR_UDID="$simulator_id" SIMULATOR_REUSE_SIMULATOR="${reuse_simulator:-}" XCTESTRUN_RUNNER_PID="${BASHPID:-$$}" "%(clean_up_simulator_action_binary)s"
+_clean_up_simulator
 
 if [[ "$post_action_determines_exit_code" == true ]]; then
   if [[ "$post_action_exit_code" -ne 0 ]]; then
